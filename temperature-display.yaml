@@ -1,0 +1,199 @@
+esphome:
+  name: esp8266-room-sensor
+  friendly_name: "ESP8266 Room Sensor"
+  on_boot:
+    priority: 600
+    then:
+      - lambda: |-
+          for (int i = 0; i < 24; i++) {
+            id(temp_history)[i] = NAN;
+          }
+          id(temp_history_index) = 0;
+          id(temp_history_count) = 0;
+
+esp8266:
+  board: d1_mini
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+logger:
+  level: INFO
+
+api:
+  password: ""
+
+ota:
+  - platform: esphome
+    password: ""
+
+globals:
+  - id: temp_history
+    type: float[24]
+    restore_value: no
+  - id: temp_history_index
+    type: int
+    restore_value: no
+    initial_value: "0"
+  - id: temp_history_count
+    type: int
+    restore_value: no
+    initial_value: "0"
+
+interval:
+  - interval: 5s
+    then:
+      - lambda: |-
+          if (isnan(id(room_temp).state)) {
+            return;
+          }
+
+          id(temp_history)[id(temp_history_index)] = id(room_temp).state;
+          id(temp_history_index) = (id(temp_history_index) + 1) % 24;
+          if (id(temp_history_count) < 24) {
+            id(temp_history_count) += 1;
+          }
+
+sensor:
+  - platform: dht
+    pin: D4
+    temperature:
+      name: "Anders Room Temperature"
+      id: room_temp
+      accuracy_decimals: 1
+      filters:
+        - sliding_window_moving_average:
+            window_size: 5
+            send_every: 1
+    humidity:
+      name: "Anders Room Relative Humidity"
+      id: room_humidity
+      accuracy_decimals: 0
+      filters:
+        - sliding_window_moving_average:
+            window_size: 5
+            send_every: 1
+    model: DHT11
+    update_interval: 5s
+
+  - platform: wifi_signal
+    name: "WiFi Signal"
+    update_interval: 5s
+
+  - platform: template
+    name: "Anders Room Dew Point"
+    id: room_dew_point
+    unit_of_measurement: "°C"
+    icon: "mdi:water-thermometer"
+    accuracy_decimals: 1
+    device_class: temperature
+    state_class: measurement
+    update_interval: 5s
+    lambda: |-
+      if (isnan(id(room_temp).state) || isnan(id(room_humidity).state)) {
+        return NAN;
+      }
+      const float temp = id(room_temp).state;
+      const float rh = id(room_humidity).state;
+      if (temp < -40.0f || temp > 80.0f || rh <= 0.0f || rh > 100.0f) {
+        return NAN;
+      }
+      const float gamma = logf(rh / 100.0f) + (17.27f * temp) / (237.7f + temp);
+      return (237.7f * gamma) / (17.27f - gamma);
+
+  - platform: template
+    name: "Anders Room Absolute Humidity"
+    id: room_abs_humidity
+    unit_of_measurement: "g/m3"
+    icon: "mdi:weather-humidity"
+    accuracy_decimals: 1
+    state_class: measurement
+    update_interval: 5s
+    lambda: |-
+      if (isnan(id(room_temp).state) || isnan(id(room_humidity).state)) {
+        return NAN;
+      }
+      const float temp = id(room_temp).state;
+      const float rh = id(room_humidity).state;
+      if (temp < -40.0f || temp > 80.0f || rh <= 0.0f || rh > 100.0f) {
+        return NAN;
+      }
+      const float vapor_pressure_hpa = (rh / 100.0f) * 6.112f * expf((17.67f * temp) / (temp + 243.5f));
+      return 216.7f * vapor_pressure_hpa / (273.15f + temp);
+
+i2c:
+  sda: D2
+  scl: D1
+  frequency: 400kHz
+  scan: true
+
+font:
+  - file: "gfonts://Roboto"
+    id: roboto
+    size: 14
+
+display:
+  - platform: ssd1306_i2c
+    model: SSD1306 128x64
+    address: 0x3C
+    update_interval: 5s
+    auto_clear_enabled: true
+    lambda: |-
+      const int graph_top = 16;
+      const int graph_left = 0;
+      const int graph_right = 127;
+      const int graph_bottom = 63;
+      const int graph_height = graph_bottom - graph_top;
+
+      if (isnan(id(room_temp).state)) {
+        it.printf(0, 0, id(roboto), "--C ");
+      } else {
+        it.printf(0, 0, id(roboto), "%.1fC ", id(room_temp).state);
+      }
+      if (isnan(id(room_humidity).state)) {
+        it.printf(48, 0, id(roboto), "--%%");
+      } else {
+        it.printf(48, 0, id(roboto), "%.0f%%", id(room_humidity).state);
+      }
+
+      if (id(temp_history_count) >= 2) {
+        float min_v = 9999.0f;
+        float max_v = -9999.0f;
+        for (int i = 0; i < 24; i++) {
+          float v = id(temp_history)[i];
+          if (!isnan(v)) {
+            min_v = min(min_v, v);
+            max_v = max(max_v, v);
+          }
+        }
+
+        if (max_v - min_v < 1.0f) {
+          max_v += 1.0f;
+          min_v -= 1.0f;
+        }
+
+        int prev_x = -1;
+        int prev_y = -1;
+
+        const int old_start = (id(temp_history_index) - id(temp_history_count) + 24) % 24;
+        for (int p = 0; p < id(temp_history_count); p++) {
+          int idx = (old_start + p) % 24;
+          float v = id(temp_history)[idx];
+          if (isnan(v)) {
+            prev_x = -1;
+            prev_y = -1;
+            continue;
+          }
+
+          int x = graph_left + (graph_right - graph_left) * p / max(1, id(temp_history_count) - 1);
+          int y = graph_top + graph_height - int((v - min_v) * graph_height / (max_v - min_v));
+
+          if (prev_x >= 0) {
+            it.line(prev_x, prev_y, x, y);
+          }
+
+          prev_x = x;
+          prev_y = y;
+        }
+      }
